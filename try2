@@ -1,0 +1,345 @@
+#!/usr/bin/env python3
+"""Keyboard controller for the Arduino Nano 8-thruster / 6-DOF AUV firmware.
+
+The Nano firmware must accept:
+    DOF,surge,sway,heave,roll,pitch,yaw\n
+and STOP / STATUS commands. It performs the 6x8 thruster mixing itself.
+
+Controls are LATCHED: press a direction key to command that axis. The command
+continues until the opposite key, SPACE/X (STOP), or Q (quit) is pressed.
+This avoids relying on terminal key-release events, which normal Linux
+terminals do not provide. A link-loss timeout in the Nano remains the backup.
+"""
+
+from __future__ import annotations
+
+import argparse
+import curses
+import sys
+import time
+from typing import Optional
+
+try:
+    import serial
+    from serial.tools import list_ports
+except ImportError:
+    print("Missing pyserial. Install it with: python3 -m pip install pyserial", file=sys.stderr)
+    raise SystemExit(1)
+
+BAUD_RATE = 115200
+SEND_INTERVAL_S = 0.10       # 10 Hz; Nano DOF timeout is 500 ms
+SERIAL_TIMEOUT_S = 0.01
+CALIBRATION_TIMEOUT_S = 150.0
+DEFAULT_POWER = 0.20
+MIN_POWER = 0.05
+MAX_POWER = 0.60             # conservative keyboard limit; raise only after safe tests
+POWER_STEP = 0.05
+
+AXIS_NAMES = ("SURGE", "SWAY", "HEAVE", "ROLL", "PITCH", "YAW")
+
+# Each entry: (DOF index, sign, user-facing action).
+KEYMAP = {
+    "w": (0, +1, "Surge forward"),
+    "s": (0, -1, "Surge reverse"),
+    "a": (1, -1, "Sway left"),
+    "d": (1, +1, "Sway right"),
+    "r": (2, +1, "Heave up"),
+    "f": (2, -1, "Heave down"),
+    "u": (3, -1, "Roll negative"),
+    "o": (3, +1, "Roll positive"),
+    "i": (4, +1, "Pitch positive"),
+    "k": (4, -1, "Pitch negative"),
+    "j": (5, -1, "Yaw left / counter-clockwise"),
+    "l": (5, +1, "Yaw right / clockwise"),
+}
+
+
+def discover_port() -> str:
+    """Find a likely Arduino USB serial device, excluding onboard UARTs."""
+    candidates = []
+    for info in list_ports.comports():
+        dev = info.device or ""
+        if not dev.startswith(("/dev/ttyUSB", "/dev/ttyACM")):
+            continue
+        desc = " ".join((info.description or "", info.manufacturer or "", info.product or "")).lower()
+        score = 0
+        if (info.vid, info.pid) in {
+            (0x1A86, 0x7523), (0x1A86, 0x5523), (0x2341, 0x0043),
+            (0x2341, 0x0001), (0x2A03, 0x0043), (0x0403, 0x6001),
+            (0x10C4, 0xEA60),
+        }:
+            score += 100
+        if any(word in desc for word in ("arduino", "ch340", "ch341", "usb serial", "ftdi", "cp210")):
+            score += 50
+        candidates.append((score, dev))
+
+    if not candidates:
+        raise RuntimeError("No USB serial port found. Check the Nano, then run: arduino-cli board list")
+    candidates.sort(key=lambda item: (-item[0], item[1]))
+    return candidates[0][1]
+
+
+def wait_for_calibration(ser: serial.Serial) -> list[str]:
+    """Wait for and return the telemetry columns printed by the matching Nano sketch."""
+    print("Waiting for Nano IMU calibration to finish...")
+    print("Keep the IMU still during gyro calibration and rotate the compass during its calibration.")
+    print("Waiting for the FUSED_YAW telemetry header (up to 150 seconds).\n", flush=True)
+    deadline = time.monotonic() + CALIBRATION_TIMEOUT_S
+    while time.monotonic() < deadline:
+        raw = ser.readline()
+        if not raw:
+            continue
+        line = raw.decode("utf-8", errors="replace").strip()
+        if not line:
+            continue
+        print("NANO:", line, flush=True)
+        upper = line.upper()
+        if "FUSED_YAW" in upper and "ROLL" in upper and "PITCH" in upper:
+            return upper
+    raise TimeoutError("Nano did not finish calibration / print FUSED_YAW header within 150 seconds")
+
+
+def make_dof_packet(values: list[float]) -> bytes:
+    if len(values) != 6 or any(not -1.0 <= v <= 1.0 for v in values):
+        raise ValueError("DOF values must contain six numbers in the range -1..+1")
+    return ("DOF," + ",".join(f"{v:.3f}" for v in values) + "\n").encode("ascii")
+
+
+def send_stop(ser: serial.Serial) -> None:
+    try:
+        if ser.is_open:
+            ser.write(b"STOP\n")
+            ser.flush()
+    except (serial.SerialException, OSError):
+        pass
+
+
+def safe_addstr(screen, row: int, col: int, value: str, width: int) -> None:
+    """Write clipped text without allowing small-terminal curses errors to abort control."""
+    if row < 0 or col < 0 or width <= 1:
+        return
+    try:
+        screen.addstr(row, col, value[: max(0, width - col - 1)])
+    except curses.error:
+        pass
+
+
+def parse_telemetry(line: str, header: Optional[list[str]]) -> tuple[Optional[list[str]], dict[str, str]]:
+    """Parse the Nano's pipe-separated table. Ignore all non-table diagnostics."""
+    parts = [part.strip() for part in line.split("|")]
+    upper = [part.upper() for part in parts]
+    if "FUSED_YAW" in upper and "ROLL" in upper and "PITCH" in upper:
+        return upper, {}
+    if not header or len(parts) != len(header):
+        return header, {}
+    if not parts or not parts[0].isdigit():
+        return header, {}
+    return header, dict(zip(header, parts))
+
+
+def draw_screen(screen, port: str, values: list[float], power: float,
+                armed: bool, telemetry: dict[str, str], last_message: str,
+                show_help: bool) -> None:
+    screen.erase()
+    height, width = screen.getmaxyx()
+    safe_addstr(screen, 0, 0, "AUV KEYBOARD CONTROL - ARDUINO NANO / 8 THRUSTERS", width)
+    safe_addstr(screen, 1, 0, f"Port: {port}   Baud: {BAUD_RATE}   Link: ACTIVE", width)
+    safe_addstr(screen, 3, 0, "MOVEMENT KEYS (press once to set; command stays active until changed):", width)
+    safe_addstr(screen, 4, 0, "W/S Surge + / -        A/D Sway - / +        R/F Heave + / -", width)
+    safe_addstr(screen, 5, 0, "U/O Roll - / +         I/K Pitch + / -       J/L Yaw left / right", width)
+    safe_addstr(screen, 6, 0, "Different axes can be combined by pressing their keys one after another.", width)
+    safe_addstr(screen, 7, 0, "SPACE or X = STOP all thrusters   0 = zero DOF + heading hold   Q = STOP and quit", width)
+    safe_addstr(screen, 8, 0, "H = yaw hold   N = clear last DOF axis   V = Nano STATUS   ? = help", width)
+    safe_addstr(screen, 9, 0, f"Power: {power:.2f}   |   1=0.10  2=0.20  3=0.35  4=0.50  +/- adjust by 0.05 (max {MAX_POWER:.2f})", width)
+
+    safe_addstr(screen, 11, 0, "CURRENT 6-DOF COMMAND (normalized -1.00 to +1.00):", width)
+    safe_addstr(screen, 12, 0, "   ".join(f"{name}: {value:+.2f}" for name, value in zip(AXIS_NAMES, values)), width)
+    safe_addstr(screen, 13, 0, f"Controller: {'ARMED - command is being refreshed' if armed else 'STOPPED - ESCs commanded neutral'}", width)
+
+    yaw = telemetry.get("FUSED_YAW", "--")
+    mag_valid = telemetry.get("MAG_VALID", "--")
+    mag_trusted = telemetry.get("MAG_TRUSTED", "--")
+    yaw_rate = telemetry.get("YAW_RATE", "--")
+    failsafe = telemetry.get("ESC_FAILSAFE", "--")
+    safe_addstr(screen, 15, 0, f"IMU: Yaw={yaw} deg   Yaw rate={yaw_rate} deg/s   Compass valid={mag_valid} trusted={mag_trusted}", width)
+    safe_addstr(screen, 16, 0, f"Nano ESC failsafe flag: {failsafe}   (1 means command timeout / stopped)", width)
+    safe_addstr(screen, 18, 0, f"Nano: {last_message}", width)
+
+    if show_help:
+        safe_addstr(screen, 20, 0, "HELP:", width)
+        safe_addstr(screen, 21, 0, "The Nano applies your exact 6x8 matrix in T1..T8 order. Python sends six DOF values;", width)
+        safe_addstr(screen, 22, 0, "the Nano computes all eight ESC pulse widths and normalizes their combined output.", width)
+        safe_addstr(screen, 23, 0, "Yaw input near zero invokes the Nano's heading-hold controller when compass is trusted.", width)
+        safe_addstr(screen, 24, 0, "SPACE/X and Q send STOP. If this link fails, the Nano's 500 ms failsafe should neutralize ESCs.", width)
+        safe_addstr(screen, 25, 0, "Verify each motor's physical direction at low power with the vehicle secured before water tests.", width)
+    safe_addstr(screen, max(0, height - 1), 0, "Press ? to hide/show help. Keep the vehicle secured and clear of people during testing.", width)
+    screen.refresh()
+
+
+def set_axis(values: list[float], index: int, sign: int, power: float) -> None:
+    values[index] = float(sign) * power
+
+
+def keyboard_loop(screen, ser: serial.Serial, port: str, header: list[str]) -> None:
+    curses.curs_set(0)
+    screen.keypad(True)
+    screen.nodelay(True)
+
+    values = [0.0] * 6
+    power = DEFAULT_POWER
+    armed = False
+    last_send = 0.0
+    last_status_request = 0.0
+    telemetry: dict[str, str] = {}
+    last_message = "Ready; motors stopped. Press a movement key to command the vehicle."
+    show_help = False
+    last_axis_index: Optional[int] = None
+    ser.timeout = SERIAL_TIMEOUT_S
+    ser.write_timeout = 0.25
+
+    # Ensure motors remain neutral on entering the control screen.
+    send_stop(ser)
+
+    while True:
+        # Read at most a few lines each cycle so telemetry cannot starve keyboard input.
+        for _ in range(4):
+            raw = ser.readline()
+            if not raw:
+                break
+            line = raw.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            header, parsed = parse_telemetry(line, header)
+            if parsed:
+                telemetry = parsed
+            elif line.startswith(("ACK,", "STATUS,", "ERROR,", "ESC FAILSAFE", "MAG", "WARNING")):
+                last_message = line[:160]
+
+        # Handle every queued key. Repeated movement keys simply refresh the same setpoint.
+        for _ in range(12):
+            key = screen.getch()
+            if key == -1:
+                break
+            if key in (ord("q"), ord("Q")):
+                send_stop(ser)
+                return
+            if key in (ord("x"), ord("X"), ord(" ")):
+                values = [0.0] * 6
+                armed = False
+                send_stop(ser)
+                last_message = "STOP sent: all eight ESCs commanded to neutral."
+                continue
+            if key in (ord("0"),):
+                values = [0.0] * 6
+                armed = True
+                last_message = "Zero DOF command active: compass heading hold remains enabled when usable."
+                continue
+            if key in (ord("h"), ord("H")):
+                values[5] = 0.0
+                last_axis_index = 5
+                armed = True
+                last_message = "Yaw input set to zero: heading hold enabled when compass is valid/trusted."
+                continue
+            if key in (ord("n"), ord("N")):
+                if last_axis_index is None:
+                    last_message = "No axis selected yet. Press a movement key first."
+                else:
+                    values[last_axis_index] = 0.0
+                    last_message = f"{AXIS_NAMES[last_axis_index]} set to zero; other axes retained."
+                    armed = True
+                continue
+            if key in (ord("v"), ord("V")):
+                try:
+                    ser.write(b"STATUS\n")
+                    ser.flush()
+                    last_status_request = time.monotonic()
+                except (serial.SerialException, OSError) as exc:
+                    last_message = f"STATUS write failed: {exc}"
+                continue
+            if key in (ord("?"),):
+                show_help = not show_help
+                continue
+            if key in (ord("1"), ord("2"), ord("3"), ord("4")):
+                power = {ord("1"): 0.10, ord("2"): 0.20, ord("3"): 0.35, ord("4"): 0.50}[key]
+                for idx, value in enumerate(values):
+                    if value != 0.0:
+                        values[idx] = (1.0 if value > 0 else -1.0) * power
+                last_message = f"Power set to {power:.2f}; active axes scaled to this level."
+                continue
+            if key in (ord("+"), ord("=")):
+                power = min(MAX_POWER, round(power + POWER_STEP, 2))
+                for idx, value in enumerate(values):
+                    if value != 0.0:
+                        values[idx] = (1.0 if value > 0 else -1.0) * power
+                last_message = f"Power increased to {power:.2f}."
+                continue
+            if key == ord("-"):
+                power = max(MIN_POWER, round(power - POWER_STEP, 2))
+                for idx, value in enumerate(values):
+                    if value != 0.0:
+                        values[idx] = (1.0 if value > 0 else -1.0) * power
+                last_message = f"Power decreased to {power:.2f}."
+                continue
+
+            try:
+                char = chr(key).lower()
+            except (ValueError, TypeError):
+                char = ""
+            if char in KEYMAP:
+                index, sign, action = KEYMAP[char]
+                set_axis(values, index, sign, power)
+                last_axis_index = index
+                armed = True
+                last_message = f"{action}: {values[index]:+.2f}. Other active axes retained."
+
+        now = time.monotonic()
+        if armed and (now - last_send) >= SEND_INTERVAL_S:
+            try:
+                ser.write(make_dof_packet(values))
+                ser.flush()
+                last_send = now
+            except (serial.SerialException, OSError) as exc:
+                last_message = f"SERIAL WRITE ERROR: {exc}"
+                send_stop(ser)
+                raise
+
+        draw_screen(screen, port, values, power, armed, telemetry, last_message, show_help)
+        time.sleep(0.02)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Keyboard control for an Arduino Nano 8-thruster AUV")
+    parser.add_argument("--port", help="Serial port, e.g. /dev/ttyUSB0 (auto-detected by default)")
+    args = parser.parse_args()
+
+    port = args.port or discover_port()
+    print(f"Connecting to Arduino Nano on {port} at {BAUD_RATE} baud...")
+    ser = serial.Serial(port=port, baudrate=BAUD_RATE, timeout=SERIAL_TIMEOUT_S, write_timeout=0.5)
+    try:
+        header = wait_for_calibration(ser)
+        print("Nano calibration complete. Opening keyboard controller...", flush=True)
+        curses.wrapper(keyboard_loop, ser, port, header)
+        return 0
+    except KeyboardInterrupt:
+        print("\nKeyboard interrupt: sending STOP...", flush=True)
+        send_stop(ser)
+        return 0
+    except curses.error as exc:
+        send_stop(ser)
+        print(f"Terminal UI error: {exc}. Run this script in a normal interactive terminal.", file=sys.stderr)
+        return 3
+    except Exception:
+        send_stop(ser)
+        raise
+    finally:
+        send_stop(ser)
+        if ser.is_open:
+            ser.close()
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except (RuntimeError, TimeoutError, serial.SerialException, OSError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        raise SystemExit(2)
