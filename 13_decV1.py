@@ -3,172 +3,140 @@ import serial
 import serial.tools.list_ports
 import time
 import re
-import sys
-
-# ==========================================
-# CONFIGURATION
-# ==========================================
 
 BAUD_RATE = 115200
-SERIAL_TIMEOUT = 2
-RECONNECT_DELAY = 2
 
-# Reference values after calibration
-reference_yaw = None
-reference_pitch = None
-reference_roll = None
+ser = None
+reference = None
 
-# ==========================================
-# AUTOMATIC ARDUINO PORT DETECTION
-# ==========================================
 
 def find_arduino():
 
-    ports = serial.tools.list_ports.comports()
+    while True:
 
-    for port in ports:
+        ports = list(serial.tools.list_ports.comports())
 
-        description = port.description.lower()
-        manufacturer = (port.manufacturer or "").lower()
+        print("\nSEARCHING FOR ARDUINO NANO...")
 
-        if (
-            "arduino" in description
-            or "ch340" in description
-            or "usb serial" in description
-            or "usb-serial" in description
-            or "wch" in manufacturer
-        ):
-            print(f"\nARDUINO FOUND: {port.device}")
-            print(f"DEVICE: {port.description}")
+        if not ports:
+            print("NO SERIAL DEVICES FOUND")
+            time.sleep(2)
+            continue
 
-            return port.device
+        for p in ports:
 
-    return None
+            print(
+                f"FOUND: {p.device} | "
+                f"{p.description} | VID={p.vid} PID={p.pid}"
+            )
+
+        # Prefer USB serial devices
+        candidates = [
+            p.device for p in ports
+            if p.device.startswith(("/dev/ttyUSB", "/dev/ttyACM"))
+        ]
+
+        # Fallback: try every available serial device
+        if not candidates:
+            candidates = [p.device for p in ports]
+
+        for port in candidates:
+
+            try:
+
+                print(f"\nCONNECTING TO {port}...")
+
+                connection = serial.Serial(
+                    port,
+                    BAUD_RATE,
+                    timeout=1
+                )
+
+                # Nano automatically restarts on serial connection
+                time.sleep(3)
+                connection.reset_input_buffer()
+
+                print("ARDUINO SERIAL CONNECTION ESTABLISHED")
+
+                return connection
+
+            except (serial.SerialException, OSError) as e:
+
+                print(f"FAILED: {port} - {e}")
+
+        time.sleep(2)
 
 
-# ==========================================
-# PARSE SENSOR DATA
-# ==========================================
-
-def parse_data(data):
+def parse_data(line):
 
     pattern = (
-        r"YAW:\s*(-?\d+\.?\d*)"
-        r".*?PITCH:\s*(-?\d+\.?\d*)"
-        r".*?ROLL:\s*(-?\d+\.?\d*)"
+        r"YAW:\s*(-?\d+(?:\.\d+)?)"
+        r".*?PITCH:\s*(-?\d+(?:\.\d+)?)"
+        r".*?ROLL:\s*(-?\d+(?:\.\d+)?)"
     )
 
-    match = re.search(pattern, data, re.IGNORECASE)
+    match = re.search(pattern, line, re.IGNORECASE)
 
     if match:
-
-        yaw = float(match.group(1))
-        pitch = float(match.group(2))
-        roll = float(match.group(3))
-
-        return yaw, pitch, roll
+        return tuple(map(float, match.groups()))
 
     return None
 
 
-# ==========================================
-# DELTA CALCULATION
-# ==========================================
+def delta(current, initial):
 
-def calculate_delta(current, reference):
-
-    # Handle angle wraparound at +/-180 degrees
-    return (current - reference + 180) % 360 - 180
+    return (current - initial + 180) % 360 - 180
 
 
-# ==========================================
-# DISPLAY DATA
-# ==========================================
+def display(yaw, pitch, roll):
 
-def display_data(yaw, pitch, roll):
+    global reference
 
-    global reference_yaw
-    global reference_pitch
-    global reference_roll
+    if reference is None:
 
-    if reference_yaw is None:
+        reference = (yaw, pitch, roll)
 
-        reference_yaw = yaw
-        reference_pitch = pitch
-        reference_roll = roll
+        print("\n==============================================")
+        print("FIRST READING AFTER ARDUINO CALIBRATION")
+        print("==============================================")
 
-        print("\n========================================")
-        print("CALIBRATION REFERENCE CAPTURED")
-        print("========================================")
+        print(f"REFERENCE YAW   : {yaw:.2f}")
+        print(f"REFERENCE PITCH : {pitch:.2f}")
+        print(f"REFERENCE ROLL  : {roll:.2f}")
 
-        print(f"Reference Yaw   : {yaw:.2f}")
-        print(f"Reference Pitch : {pitch:.2f}")
-        print(f"Reference Roll  : {roll:.2f}")
+        print("==============================================\n")
 
-    delta_yaw = calculate_delta(yaw, reference_yaw)
-    delta_pitch = calculate_delta(pitch, reference_pitch)
-    delta_roll = calculate_delta(roll, reference_roll)
+    dy = delta(yaw, reference[0])
+    dp = delta(pitch, reference[1])
+    dr = delta(roll, reference[2])
 
     print(
         f"YAW: {yaw:8.2f} | "
         f"PITCH: {pitch:8.2f} | "
         f"ROLL: {roll:8.2f} || "
-        f"DELTA YAW: {delta_yaw:8.2f} | "
-        f"DELTA PITCH: {delta_pitch:8.2f} | "
-        f"DELTA ROLL: {delta_roll:8.2f}"
+        f"DELTA YAW: {dy:8.2f} | "
+        f"DELTA PITCH: {dp:8.2f} | "
+        f"DELTA ROLL: {dr:8.2f}"
     )
 
 
-# ==========================================
-# MAIN PROGRAM
-# ==========================================
-
 def main():
 
-    global reference_yaw
-    global reference_pitch
-    global reference_roll
+    global ser, reference
 
-    print("\n==============================================")
-    print("     ARDUINO NANO MPU + MAGNETOMETER")
+    print("==============================================")
+    print(" RASPBERRY PI 5 - ARDUINO NANO SENSOR MONITOR")
     print("==============================================")
 
     while True:
 
         try:
 
-            port = find_arduino()
+            ser = find_arduino()
 
-            if port is None:
+            reference = None
 
-                print("Searching for Arduino Nano...")
-                time.sleep(RECONNECT_DELAY)
-                continue
-
-            print(f"\nCONNECTING TO {port}...")
-
-            # Opening serial triggers Arduino Nano reset
-            ser = serial.Serial(
-                port,
-                BAUD_RATE,
-                timeout=SERIAL_TIMEOUT
-            )
-
-            print("ARDUINO CONNECTED!")
-            print("WAITING FOR SENSOR CALIBRATION...")
-
-            # Clear previous reference after reconnect
-            reference_yaw = None
-            reference_pitch = None
-            reference_roll = None
-
-            # Wait for Arduino reset and calibration
-            time.sleep(2)
-
-            ser.reset_input_buffer()
-
-            print("\nLIVE SENSOR DATA")
-            print("-" * 150)
+            print("\nWAITING FOR ARDUINO CALIBRATION...\n")
 
             while True:
 
@@ -179,42 +147,38 @@ def main():
                 if not line:
                     continue
 
-                # Show Arduino calibration/status messages
-                if not any(
-                    key in line.upper()
-                    for key in ["YAW:", "PITCH:", "ROLL:"]
-                ):
-                    print(f"[ARDUINO] {line}")
-                    continue
+                data = parse_data(line)
 
-                result = parse_data(line)
+                if data:
 
-                if result is not None:
+                    display(*data)
 
-                    yaw, pitch, roll = result
+                else:
 
-                    display_data(yaw, pitch, roll)
-
-        except (serial.SerialException, OSError) as e:
-
-            print(f"\nCONNECTION LOST: {e}")
-            print("RECONNECTING...")
-
-            reference_yaw = None
-            reference_pitch = None
-            reference_roll = None
-
-            try:
-                ser.close()
-            except:
-                pass
-
-            time.sleep(RECONNECT_DELAY)
+                    print("[ARDUINO]", line)
 
         except KeyboardInterrupt:
 
-            print("\nPROGRAM STOPPED.")
-            sys.exit(0)
+            print("\nPROGRAM STOPPED")
+            break
+
+        except (serial.SerialException, OSError) as e:
+
+            print("\nCONNECTION LOST:", e)
+
+            reference = None
+
+            try:
+                if ser and ser.is_open:
+                    ser.close()
+            except:
+                pass
+
+            print("RECONNECTING...")
+            time.sleep(2)
+
+    if ser and ser.is_open:
+        ser.close()
 
 
 if __name__ == "__main__":
